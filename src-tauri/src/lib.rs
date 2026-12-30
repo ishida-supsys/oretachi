@@ -2213,11 +2213,15 @@ fn system_metrics_stop(state: State<SystemMetricsState>) {
 
 /// メインウィンドウの WebView2 にネイティブ診断イベントを登録する (Windows 限定)。
 ///
-/// - `ProcessFailed`: browser/renderer プロセス破綻を ERROR ログ。完全アイドル中のフリーズ
-///   (WebView2Feedback #4141: idle 時 browser プロセス破綻) を **アプリ側ログに初めて残す** 決定打。
+/// - `ProcessFailed`: browser/renderer/GPU 等のプロセス破綻を ERROR ログ (kind は名前付き)。
+///   完全アイドル中のフリーズ (WebView2Feedback #4141: idle 時 browser プロセス破綻) を
+///   **アプリ側ログに初めて残す** 決定打。
 /// - `NewBrowserVersionAvailable`: WebView2 ランタイム自動更新検知を WARN ログ。更新→破綻仮説の裏付け/反証用。
 ///
-/// 失敗してもアプリ動作には影響させない (ログのみ)。**回復処理は一切行わない** (記録に徹する)。
+/// 失敗してもアプリ動作には影響させない。基本は記録のみだが、**GPU プロセス終了 (kind=6) だけは
+/// 例外として `webview-gpu-lost` イベントを全 webview へ emit する** (#444)。GPU 消失後は
+/// xterm WebGL のテクスチャアトラスが空白のまま残り、端末が文字抜けで復旧しないため、
+/// フロント側 (useTerminalVisibility) がアトラスを作り直せるようにする。
 #[cfg(target_os = "windows")]
 fn subscribe_webview2_diagnostics(window: &tauri::WebviewWindow) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -2225,20 +2229,46 @@ fn subscribe_webview2_diagnostics(window: &tauri::WebviewWindow) {
     };
     use webview2_com::{NewBrowserVersionAvailableEventHandler, ProcessFailedEventHandler};
 
-    let result = window.with_webview(|webview| unsafe {
+    /// COREWEBVIEW2_PROCESS_FAILED_KIND の値 (WebView2 SDK 定義)。
+    const KIND_GPU_PROCESS_EXITED: i32 = 6;
+    fn kind_name(kind: i32) -> &'static str {
+        match kind {
+            0 => "BROWSER_PROCESS_EXITED",
+            1 => "RENDER_PROCESS_EXITED",
+            2 => "RENDER_PROCESS_UNRESPONSIVE",
+            3 => "FRAME_RENDER_PROCESS_EXITED",
+            4 => "UTILITY_PROCESS_EXITED",
+            5 => "SANDBOX_HELPER_PROCESS_EXITED",
+            6 => "GPU_PROCESS_EXITED",
+            7 => "PPAPI_PLUGIN_PROCESS_EXITED",
+            8 => "PPAPI_BROKER_PROCESS_EXITED",
+            9 => "UNKNOWN_PROCESS_EXITED",
+            _ => "UNRECOGNIZED",
+        }
+    }
+
+    let app_handle = window.app_handle().clone();
+    let result = window.with_webview(move |webview| unsafe {
         // ProcessFailed は ICoreWebView2 直下のイベント。
         match webview.controller().CoreWebView2() {
             Ok(core) => {
                 let handler = ProcessFailedEventHandler::create(Box::new(
-                    |_sender, args: Option<ICoreWebView2ProcessFailedEventArgs>| {
+                    move |_sender, args: Option<ICoreWebView2ProcessFailedEventArgs>| {
                         let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(-1);
                         if let Some(a) = args.as_ref() {
                             let _ = a.ProcessFailedKind(&mut kind);
                         }
                         log::error!(
-                            "[webview2] ProcessFailed kind={} (browser/renderer プロセス破綻; アイドル時フリーズの疑い WebView2Feedback#4141)",
-                            kind.0
+                            "[webview2] ProcessFailed kind={} ({}) (プロセス破綻; アイドル時フリーズの疑い WebView2Feedback#4141)",
+                            kind.0,
+                            kind_name(kind.0)
                         );
+                        if kind.0 == KIND_GPU_PROCESS_EXITED {
+                            // GPU プロセスは全 webview で共有。復旧は各 webview のフロントが行う (#444)。
+                            if let Err(e) = app_handle.emit("webview-gpu-lost", ()) {
+                                log::warn!("[webview2] webview-gpu-lost emit 失敗: {}", e);
+                            }
+                        }
                         Ok(())
                     },
                 ));

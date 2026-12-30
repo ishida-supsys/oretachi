@@ -1,6 +1,7 @@
 import type { Terminal } from "@xterm/xterm";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { logDebug } from "../utils/log";
+import { listen } from "@tauri-apps/api/event";
+import { logDebug, logWarn } from "../utils/log";
 
 // WebGL コンテキストはブラウザ全体で上限 (~16) があり、端末数ぶん生成すると
 // コンテキストロスの連鎖や compositor 停止 (webview ハング) を招く。
@@ -11,6 +12,56 @@ let webglContextCount = 0;
 
 /** オフスクリーン退避後に WebGL を破棄するまでの猶予 (トレイ開閉連打での生成/破棄チャーン回避)。 */
 const WEBGL_DISPOSE_DELAY_MS = 5000;
+
+// #444: GPU プロセス終了/コンテキスト復元後、xterm のテクスチャアトラスは同一設定の端末間で
+// 共有されたまま中身 (GPU 側 canvas) だけ失われ、描画済み扱いのグリフが空白になる。
+// タブ切替や fit では直らないため、ロード中の全 WebGL 端末のアトラスを作り直して再描画する。
+// アトラスは共有なので、1 端末だけでなく全端末に対して行う必要がある。
+interface LoadedWebgl {
+  addon: WebglAddon;
+  getTerminal: () => Terminal | null;
+  getSessionId: () => number | null;
+}
+const loadedWebgl = new Set<LoadedWebgl>();
+let gpuLostListenerStarted = false;
+
+/** 復元イベントは全端末ぶん一斉に届くため、短時間の連続呼び出しは 1 回にまとめる。 */
+const RECOVER_DEBOUNCE_MS = 300;
+let recoverTimer: ReturnType<typeof setTimeout> | null = null;
+let recoverReasons = new Set<string>();
+
+function recoverAllWebgl(reason: string): void {
+  recoverReasons.add(reason);
+  if (recoverTimer !== null) return;
+  recoverTimer = setTimeout(() => {
+    recoverTimer = null;
+    const reasons = [...recoverReasons].join("+");
+    recoverReasons = new Set();
+    doRecoverAllWebgl(reasons);
+  }, RECOVER_DEBOUNCE_MS);
+}
+
+function doRecoverAllWebgl(reason: string): void {
+  logWarn(`[Terminal] WebGL アトラス再構築 reason=${reason} terminals=${loadedWebgl.size}`);
+  for (const entry of loadedWebgl) {
+    try {
+      entry.addon.clearTextureAtlas();
+      const t = entry.getTerminal();
+      t?.refresh(0, t.rows - 1);
+    } catch (e) {
+      logWarn(`[Terminal] WebGL アトラス再構築に失敗 sid=${entry.getSessionId()} ${String(e)}`);
+    }
+  }
+}
+
+/** Rust からの GPU プロセス終了通知を (webview ごとに 1 回だけ) 購読する。 */
+function ensureGpuLostListener(): void {
+  if (gpuLostListenerStarted) return;
+  gpuLostListenerStarted = true;
+  listen("webview-gpu-lost", () => recoverAllWebgl("gpu-process-exited")).catch(() => {
+    gpuLostListenerStarted = false;
+  });
+}
 
 interface TerminalVisibilityOptions {
   getTerminal: () => Terminal | null;
@@ -36,6 +87,7 @@ export function useTerminalVisibility(options: TerminalVisibilityOptions) {
   const { getTerminal, isOffscreen, setWriteSuspended, getSessionId } = options;
 
   let webglAddon: WebglAddon | null = null;
+  let loadedRef: LoadedWebgl | null = null;
   let disposeTimer: ReturnType<typeof setTimeout> | null = null;
 
   function loadWebgl(): void {
@@ -57,9 +109,29 @@ export function useTerminalVisibility(options: TerminalVisibilityOptions) {
         const t = getTerminal();
         t?.refresh(0, t.rows - 1);
       });
+      addon.onAddTextureAtlasCanvas(() => logDebug(`[Terminal] WebGL atlas page added sid=${getSessionId()}`));
+      addon.onRemoveTextureAtlasCanvas(() => logDebug(`[Terminal] WebGL atlas page removed sid=${getSessionId()}`));
       terminal.loadAddon(addon);
       webglAddon = addon;
       webglContextCount++;
+      // xterm 自身の console.log/warn は attachConsole では log ファイルに届かないため、
+      // コンテキストロス/復元を canvas から直接拾って記録する (#444)。
+      // webgl 以外の canvas (リンクレイヤ等) にも張るが、イベントは webgl canvas でしか発火しない。
+      terminal.element?.querySelectorAll("canvas").forEach((canvas) => {
+        canvas.addEventListener("webglcontextlost", () => {
+          logWarn(`[Terminal] webglcontextlost sid=${getSessionId()}`);
+        });
+        canvas.addEventListener("webglcontextrestored", () => {
+          logWarn(`[Terminal] webglcontextrestored sid=${getSessionId()}`);
+          // dispose 済みの端末のイベントでは再構築しない
+          if (webglAddon !== addon) return;
+          // xterm の復元処理は共有アトラスを作り直さないことがあるため、全端末で作り直す
+          recoverAllWebgl("webglcontextrestored");
+        });
+      });
+      loadedRef = { addon, getTerminal, getSessionId };
+      loadedWebgl.add(loadedRef);
+      ensureGpuLostListener();
       logDebug(`[Terminal] WebGL loaded sid=${getSessionId()} count=${webglContextCount}`);
     } catch {
       // DOM renderer を使用
@@ -68,6 +140,10 @@ export function useTerminalVisibility(options: TerminalVisibilityOptions) {
 
   function disposeWebgl(): void {
     if (!webglAddon) return;
+    if (loadedRef) {
+      loadedWebgl.delete(loadedRef);
+      loadedRef = null;
+    }
     try {
       webglAddon.dispose();
     } catch {
